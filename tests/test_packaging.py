@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -67,8 +68,13 @@ class PackagingTests(unittest.TestCase):
                 'platform': 'linux/amd64', 'created': '2026-11-10T00:00:00Z',
                 'packaging_fingerprint': 'd' * 64,
             }
-            for filename in ('plan.json', 'smoke-passed.json', 'build-manifest.json'):
+            patch_name = 'v1.0.9-mod-profile-mode.patch'
+            patch_path = pkg.ROOT / 'patches' / patch_name
+            for filename in ('plan.json', 'smoke-passed.json'):
                 pkg.save(build / filename, plan)
+            pkg.save(build / 'build-manifest.json', dict(plan, upstream_patch={
+                'name': patch_name, 'sha256': hashlib.sha256(patch_path.read_bytes()).hexdigest(),
+            }))
             calls = []
             def run(*args, **kwargs):
                 calls.append(args)
@@ -93,7 +99,9 @@ class PackagingTests(unittest.TestCase):
             self.assertIn('IMAGE_PREFIX=ghcr.io/tanakrit-d/project', (build / '.env.example').read_text())
             manifest = json.loads((build / 'build-manifest.json').read_text())
             self.assertEqual(set(manifest['images']), set(pkg.SERVICES))
-            self.assertTrue(any(call[:3] == ('gh', 'release', 'create') and '--draft' in call for call in calls))
+            create = next(call for call in calls if call[:3] == ('gh', 'release', 'create'))
+            self.assertIn('--draft', create)
+            self.assertIn(str(patch_path), create)
             self.assertEqual(calls[-1][:3], ('gh', 'release', 'edit'))
             pushes = [call for call in calls if call[:2] == ('docker', 'push')]
             self.assertEqual(len(pushes), len(pkg.SERVICES))
@@ -218,13 +226,20 @@ class PackagingTests(unittest.TestCase):
                 'apps/web/Dockerfile': 'FROM node:22-alpine AS base\nFROM base AS build\nFROM node:22-alpine AS runner\n',
                 'apps/moderation/Dockerfile': 'FROM node:24-trixie-slim\n',
             }
+            inventory = 'apps/server/src/infrastructure/gateways/player-anonymization.gateway.ts'
+            original = (
+                "\tmod_profiles: [\n\t\t'id',\n\t\t'name',\n\t\t'slug',\n"
+                "\t\t'description',\n\t\t'created_at',\n\t\t'updated_at',\n\t],\n"
+            )
+            files[inventory] = '\n' * 648 + original
             with tarfile.open(archive, 'w:gz') as tar:
                 for name, text in files.items():
                     info = tarfile.TarInfo('upstream/' + name)
                     data = text.encode()
                     info.size = len(data)
                     tar.addfile(info, io.BytesIO(data))
-            plan = {'corepack_version': '0.36.0', 'bases': {'node': 'node:22@sha256:' + 'a' * 64,
+            plan = {'upstream_sha': 'b' * 40,
+                    'corepack_version': '0.36.0', 'bases': {'node': 'node:22@sha256:' + 'a' * 64,
                               'moderation': 'node:24@sha256:' + 'b' * 64}}
             pkg.save(build / 'plan.json', plan)
             with patch.object(pkg, 'BUILD', build):
@@ -236,8 +251,19 @@ class PackagingTests(unittest.TestCase):
             self.assertNotIn('pnpm@latest', api)
             self.assertIn('npm install --global corepack@0.36.0 && corepack enable', api)
             self.assertIn('FROM runtime AS test', api)
-            self.assertTrue((build / 'build-manifest.json').is_file())
+            manifest = build / 'build-manifest.json'
+            self.assertNotIn('upstream_patch', json.loads(manifest.read_text()))
+            self.assertEqual((build / 'source' / inventory).read_text(), files[inventory])
             self.assertTrue((build / 'upstream-source.tar.gz').is_file())
+            plan['upstream_sha'] = 'f37cba1892044753159aefbb0f96490dcb64b525'
+            pkg.save(build / 'plan.json', plan)
+            with patch.object(pkg, 'BUILD', build):
+                pkg.prepare(str(archive))
+            expected = files[inventory].replace("\t\t'created_at',", "\t\t'mode',\n\t\t'created_at',")
+            self.assertEqual((build / 'source' / inventory).read_text(), expected)
+            self.assertEqual(json.loads(manifest.read_text())['upstream_patch']['name'],
+                             'v1.0.9-mod-profile-mode.patch')
+            self.assertEqual((build / 'upstream-source.tar.gz').read_bytes(), archive.read_bytes())
 
 
 if __name__ == '__main__':

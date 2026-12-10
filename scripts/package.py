@@ -16,6 +16,10 @@ BUILD = ROOT / '.build'
 SERVICES = ('nakama', 'api', 'web', 'moderation')
 TAG = re.compile(r'^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 PACKAGE_TAG = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-r([1-9]\d*)$')
+UPSTREAM_PATCHES = {
+    # v1.0.9 adds a game mode enum and omits it from the schema inventory.
+    'f37cba1892044753159aefbb0f96490dcb64b525': 'v1.0.9-mod-profile-mode.patch',
+}
 
 
 def run(*args, capture=False, **kwargs):
@@ -59,7 +63,7 @@ def select_tag(tags):
 def fingerprint():
     digest = hashlib.sha256()
     paths = [ROOT / 'config.json', ROOT / 'compose.yml', ROOT / '.env.example']
-    for directory in ('docker', 'scripts', '.github/workflows'):
+    for directory in ('docker', 'patches', 'scripts', '.github/workflows'):
         paths.extend(p for p in (ROOT / directory).rglob('*')
                      if p.is_file() and '__pycache__' not in p.parts)
     for path in sorted(paths):
@@ -199,9 +203,16 @@ def prepare(archive=None):
         if not engine or engine.group(1).split('@')[0] != expected_engine.split('@')[0]:
             raise ValueError('Upstream changed Nakama version; update its pinned base in config.json')
     manifest = dict(plan, source_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
-    # Capture the exact consumed source for release users and source-license compliance.
+    # Keep the original upstream archive and record any downstream source patch.
     if archive != BUILD / 'upstream-source.tar.gz':
         shutil.copyfile(archive, BUILD / 'upstream-source.tar.gz')
+    if patch_name := UPSTREAM_PATCHES.get(plan['upstream_sha']):
+        patch_path = ROOT / 'patches' / patch_name
+        run('patch', '-f', '-F', '0', '-p1', '-i', str(patch_path), cwd=source)
+        manifest['upstream_patch'] = {
+            'name': patch_name,
+            'sha256': hashlib.sha256(patch_path.read_bytes()).hexdigest(),
+        }
     shutil.copytree(ROOT / 'docker', source / 'packaging')
     save(source / 'packaging/build-manifest.json', manifest)
     save(BUILD / 'build-manifest.json', manifest)
@@ -513,11 +524,14 @@ def publish():
     notes.write_text(f"Upstream `{plan['upstream_tag']}` (`{plan['upstream_sha']}`).\n\n"
                      'Download compose.yml and .env.example for an image-only deployment. '
                      'Back up the databases before upgrading.\n')
+    assets = [BUILD / name for name in
+              ('build-manifest.json', 'compose.yml', '.env.example', 'upstream-source.tar.gz')]
+    if upstream_patch := manifest.get('upstream_patch'):
+        assets.append(ROOT / 'patches' / upstream_patch['name'])
     # A draft cannot be mistaken for a complete downloadable image set.
     run('gh', 'release', 'create', version, '--repo', repository, '--draft',
         '--target', plan['packaging_sha'], '--title', version, '--notes-file', str(notes),
-        str(BUILD / 'build-manifest.json'), str(BUILD / 'compose.yml'),
-        str(BUILD / '.env.example'), str(BUILD / 'upstream-source.tar.gz'))
+        *map(str, assets))
     run('gh', 'release', 'edit', version, '--repo', repository, '--draft=false', '--latest=false')
 
 

@@ -1,0 +1,20 @@
+--- a/apps/server/src/infrastructure/gateways/player-anonymization.gateway.ts
++++ b/apps/server/src/infrastructure/gateways/player-anonymization.gateway.ts
+@@ -649,8 +649,9 @@
+-	mod_profiles: [
+-		'id',
+-		'name',
+-		'slug',
+-		'description',
+-		'created_at',
+-		'updated_at',
+-	],
++	mod_profiles: [
++		'id',
++		'name',
++		'slug',
++		'description',
++		'mode',
++		'created_at',
++		'updated_at',
++	],
